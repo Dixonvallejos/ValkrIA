@@ -1,0 +1,582 @@
+<!DOCTYPE html>
+<html lang="es" xmlns:th="http://www.thymeleaf.org">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="_csrf" th:content="${_csrf.token}">
+    <meta name="_csrf_header" th:content="${_csrf.headerName}">
+    <title>ValkirIA</title>
+    <link rel="icon" type="image/png" href="/images/valkiria-logo.png">
+    <link rel="stylesheet" href="/css/style.css">
+</head>
+<body>
+
+<aside class="sidebar">
+    <div class="brand">
+        <img class="brand-mark" src="/images/valkiria-logo.png" alt="ValkirIA">
+        <div>
+            <div class="logo">ValkirIA</div>
+            <div class="subtitle">Ollama conectado</div>
+        </div>
+    </div>
+
+    <button class="new-chat" type="button" onclick="newChat()">Nueva conversacion</button>
+
+    <button class="incognito-toggle" id="incognito-toggle" type="button" onclick="toggleIncognito()">
+        <span class="incognito-dot"></span>
+        Chat incognito
+    </button>
+
+    <div class="history-panel">
+        <div class="side-label">Historial</div>
+        <div class="chat-history" id="chat-history">
+            <div class="history-empty">Sin conversaciones</div>
+        </div>
+    </div>
+
+    <div class="side-panel">
+        <div class="side-label">Modelo</div>
+        <div class="model-pill">Qwen3.5 27B</div>
+    </div>
+
+    <div class="user-panel">
+        <div class="side-label">Sesion</div>
+        <div class="user-name" th:text="${userName ?: 'Usuario'}">Usuario</div>
+        <div class="user-email" th:text="${userEmail ?: ''}"></div>
+        <form th:action="@{/logout}" method="post">
+            <button class="logout-button" type="submit">Salir</button>
+        </form>
+    </div>
+</aside>
+
+<main class="main">
+    <header class="topbar">
+        <div>
+            <strong>Chat con documentos</strong>
+            <span id="connection-status">Listo para consultar</span>
+        </div>
+    </header>
+
+    <section class="chat-container" id="chat-container">
+        <div class="welcome" id="welcome">
+            <img class="welcome-logo" src="/images/valkiria-logo.png" alt="ValkirIA">
+            <p>Escribi una pregunta o adjunta documentos para que ValkirIA los lea.</p>
+        </div>
+    </section>
+
+    <section class="composer">
+        <div class="file-row">
+            <label class="file-button" for="documents">Archivo</label>
+            <input id="documents" type="file" multiple
+                   accept=".txt,.md,.csv,.json,.xml,.html,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.odt,.ods,.odp">
+            <label class="file-button secondary" for="folder">Carpeta</label>
+            <input id="folder" type="file" webkitdirectory directory multiple>
+            <div class="file-list" id="file-list"></div>
+        </div>
+
+        <div class="input-container">
+            <textarea id="message" placeholder="Escribe un mensaje..." rows="2"></textarea>
+            <button id="send-button" type="button" onclick="sendMessage()">Enviar</button>
+        </div>
+    </section>
+</main>
+
+<script>
+const messageInput = document.getElementById("message");
+const fileInput = document.getElementById("documents");
+const folderInput = document.getElementById("folder");
+const fileList = document.getElementById("file-list");
+const chatContainer = document.getElementById("chat-container");
+const welcome = document.getElementById("welcome");
+const sendButton = document.getElementById("send-button");
+const statusLabel = document.getElementById("connection-status");
+const incognitoToggle = document.getElementById("incognito-toggle");
+const csrfToken = document.querySelector("meta[name='_csrf']").content;
+const csrfHeader = document.querySelector("meta[name='_csrf_header']").content;
+
+let responseHistory = JSON.parse(localStorage.getItem("valkiria-response-history") || "[]");
+let waitingTimer = null;
+let currentSessionId = null;
+let incognitoMode = false;
+
+fileInput.addEventListener("change", renderSelectedFiles);
+folderInput.addEventListener("change", renderSelectedFiles);
+messageInput.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.shiftKey) {
+        event.preventDefault();
+        sendMessage();
+    }
+});
+loadChatHistory();
+
+function newChat() {
+    currentSessionId = null;
+    chatContainer.innerHTML = "";
+    chatContainer.appendChild(welcome);
+    welcome.style.display = "block";
+    fileInput.value = "";
+    folderInput.value = "";
+    renderSelectedFiles();
+    statusLabel.textContent = incognitoMode ? "Modo incognito: no se guardara esta conversacion" : "Listo para consultar";
+    loadChatHistory();
+}
+
+function toggleIncognito() {
+    incognitoMode = !incognitoMode;
+    incognitoToggle.classList.toggle("active", incognitoMode);
+    newChat();
+}
+
+function renderSelectedFiles() {
+    fileList.innerHTML = "";
+    const selectedFiles = getSelectedFiles();
+
+    if (selectedFiles.length > 8) {
+        const summary = document.createElement("span");
+        summary.className = "file-chip";
+        summary.textContent = `${selectedFiles.length} archivos seleccionados`;
+        fileList.appendChild(summary);
+    }
+
+    selectedFiles.slice(0, 8).forEach((file) => {
+        const chip = document.createElement("span");
+        chip.className = "file-chip";
+        chip.textContent = `${displayFileName(file)} (${formatBytes(file.size)})`;
+        fileList.appendChild(chip);
+    });
+}
+
+async function sendMessage() {
+    const message = messageInput.value.trim();
+    const documents = getSelectedFiles();
+
+    if (!message && documents.length === 0) return;
+
+    welcome.style.display = "none";
+    appendMessage("user", message || "Analiza los documentos adjuntos.", documents);
+
+    messageInput.value = "";
+    fileInput.value = "";
+    folderInput.value = "";
+    renderSelectedFiles();
+    setSending(true);
+
+    const waitingNode = appendWaitingMessage();
+    const startedAt = Date.now();
+    startWaitingTimer(waitingNode, startedAt);
+
+    const formData = new FormData();
+    formData.append("message", message || "Analiza y resume los documentos adjuntos.");
+    formData.append("incognito", String(incognitoMode));
+    if (currentSessionId && !incognitoMode) {
+        formData.append("sessionId", currentSessionId);
+    }
+    documents.forEach((file) => formData.append("documents", file, displayFileName(file)));
+
+    try {
+        const response = await fetch("/api/chat", {
+            method: "POST",
+            headers: {
+                [csrfHeader]: csrfToken
+            },
+            body: formData
+        });
+
+        if (!response.ok) {
+            throw new Error(`HTTP ${response.status}`);
+        }
+
+        const data = await response.json();
+        const elapsedSeconds = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+        saveResponseTime(elapsedSeconds);
+
+        currentSessionId = incognitoMode ? null : data.sessionId || currentSessionId;
+        waitingNode.remove();
+        appendMessage("bot", data.response || "No se recibio respuesta.");
+        statusLabel.textContent = data.timing || `Ultima respuesta en ${formatSeconds(elapsedSeconds)}`;
+        if (!incognitoMode) {
+            loadChatHistory();
+        }
+    } catch (error) {
+        waitingNode.remove();
+        appendMessage("bot", `No se pudo completar la consulta: ${error.message}`);
+        statusLabel.textContent = "Hubo un problema con la consulta";
+    } finally {
+        stopWaitingTimer();
+        setSending(false);
+    }
+}
+
+async function loadChatHistory() {
+    const history = document.getElementById("chat-history");
+
+    try {
+        const response = await fetch("/api/chats");
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+        const chats = await response.json();
+        history.innerHTML = "";
+
+        if (chats.length === 0) {
+            const empty = document.createElement("div");
+            empty.className = "history-empty";
+            empty.textContent = "Sin conversaciones";
+            history.appendChild(empty);
+            return;
+        }
+
+        chats.forEach((chat) => {
+            const row = document.createElement("div");
+            row.className = `history-row${String(chat.id) === String(currentSessionId) ? " active" : ""}`;
+
+            const item = document.createElement("button");
+            item.type = "button";
+            item.className = "history-item";
+            item.textContent = chat.title || "Conversacion";
+            item.onclick = () => openChat(chat.id);
+
+            const deleteButton = document.createElement("button");
+            deleteButton.type = "button";
+            deleteButton.className = "history-delete";
+            deleteButton.title = "Eliminar chat";
+            deleteButton.setAttribute("aria-label", "Eliminar chat");
+            deleteButton.textContent = "x";
+            deleteButton.onclick = (event) => {
+                event.stopPropagation();
+                deleteChat(chat.id, chat.title || "esta conversacion");
+            };
+
+            row.appendChild(item);
+            row.appendChild(deleteButton);
+            history.appendChild(row);
+        });
+    } catch (error) {
+        history.innerHTML = "";
+        const item = document.createElement("div");
+        item.className = "history-empty";
+        item.textContent = "No se pudo cargar";
+        history.appendChild(item);
+    }
+}
+
+async function deleteChat(sessionId, title) {
+    if (!confirm(`Eliminar "${title}"? Esta accion no se puede deshacer.`)) {
+        return;
+    }
+
+    try {
+        const response = await fetch(`/api/chats/${sessionId}`, {
+            method: "DELETE",
+            headers: {
+                [csrfHeader]: csrfToken
+            }
+        });
+
+        if (!response.ok && response.status !== 404) {
+            throw new Error(`HTTP ${response.status}`);
+        }
+
+        if (String(currentSessionId) === String(sessionId)) {
+            newChat();
+        } else {
+            loadChatHistory();
+        }
+        statusLabel.textContent = "Chat eliminado";
+    } catch (error) {
+        statusLabel.textContent = "No se pudo eliminar el chat";
+    }
+}
+
+async function openChat(sessionId) {
+    try {
+        const response = await fetch(`/api/chats/${sessionId}`);
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+        const chat = await response.json();
+        currentSessionId = chat.id;
+        chatContainer.innerHTML = "";
+        welcome.style.display = "none";
+
+        chat.messages.forEach((message) => {
+            appendMessage(message.role === "USER" ? "user" : "bot", message.content);
+        });
+
+        statusLabel.textContent = "Conversacion cargada";
+        loadChatHistory();
+    } catch (error) {
+        statusLabel.textContent = "No se pudo abrir el chat";
+    }
+}
+
+function appendMessage(type, text, documents = []) {
+    const wrapper = document.createElement("article");
+    wrapper.className = `${type}-message message`;
+
+    const content = document.createElement("div");
+    content.className = "message-text";
+    if (type === "bot") {
+        content.innerHTML = renderMarkdown(text);
+        enableCodeCopy(content);
+    } else {
+        content.textContent = text;
+    }
+    wrapper.appendChild(content);
+
+    if (documents.length > 0) {
+        const attachments = document.createElement("div");
+        attachments.className = "attachments";
+        documents.slice(0, 12).forEach((file) => {
+            const item = document.createElement("span");
+            item.textContent = displayFileName(file);
+            attachments.appendChild(item);
+        });
+        if (documents.length > 12) {
+            const item = document.createElement("span");
+            item.textContent = `+${documents.length - 12} mas`;
+            attachments.appendChild(item);
+        }
+        wrapper.appendChild(attachments);
+    }
+
+    chatContainer.appendChild(wrapper);
+    scrollToBottom();
+}
+
+function renderMarkdown(text) {
+    const blocks = [];
+    const codePattern = /```([^\n`]*)\n?([\s\S]*?)```/g;
+    let cursor = 0;
+    let match;
+
+    while ((match = codePattern.exec(text)) !== null) {
+        if (match.index > cursor) {
+            blocks.push(renderTextBlock(text.slice(cursor, match.index)));
+        }
+
+        const language = normalizeLanguage(match[1]);
+        const code = match[2].replace(/\n$/, "");
+        blocks.push(`
+            <div class="code-block">
+                <div class="code-header">
+                    <span>${escapeHtml(language)}</span>
+                    <button class="copy-code" type="button">Copiar</button>
+                </div>
+                <pre><code>${escapeHtml(code)}</code></pre>
+            </div>
+        `);
+        cursor = codePattern.lastIndex;
+    }
+
+    if (cursor < text.length) {
+        blocks.push(renderTextBlock(text.slice(cursor)));
+    }
+
+    return blocks.join("");
+}
+
+function renderTextBlock(text) {
+    const lines = escapeHtml(text).split(/\r?\n/);
+    const html = [];
+    let paragraph = [];
+    let listOpen = false;
+
+    const flushParagraph = () => {
+        if (paragraph.length > 0) {
+            html.push(`<p>${paragraph.join("<br>")}</p>`);
+            paragraph = [];
+        }
+    };
+
+    const closeList = () => {
+        if (listOpen) {
+            html.push("</ul>");
+            listOpen = false;
+        }
+    };
+
+    lines.forEach((line) => {
+        const trimmed = line.trim();
+
+        if (!trimmed) {
+            flushParagraph();
+            closeList();
+            return;
+        }
+
+        const heading = trimmed.match(/^(#{1,4})\s+(.+)$/);
+        if (heading) {
+            flushParagraph();
+            closeList();
+            const level = Math.min(heading[1].length + 1, 5);
+            html.push(`<h${level}>${renderInlineMarkdown(heading[2])}</h${level}>`);
+            return;
+        }
+
+        const listItem = trimmed.match(/^[-*]\s+(.+)$/);
+        if (listItem) {
+            flushParagraph();
+            if (!listOpen) {
+                html.push("<ul>");
+                listOpen = true;
+            }
+            html.push(`<li>${renderInlineMarkdown(listItem[1])}</li>`);
+            return;
+        }
+
+        paragraph.push(renderInlineMarkdown(trimmed));
+    });
+
+    flushParagraph();
+    closeList();
+    return html.join("");
+}
+
+function renderInlineMarkdown(text) {
+    return text
+        .replace(/`([^`]+)`/g, "<code>$1</code>")
+        .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+}
+
+function normalizeLanguage(language) {
+    const value = language.trim().toLowerCase();
+    if (!value) return "texto";
+    if (value === "sh" || value === "shell") return "bash";
+    if (value === "js") return "javascript";
+    if (value === "ps1" || value === "powershell") return "powershell";
+    return value;
+}
+
+function enableCodeCopy(root) {
+    root.querySelectorAll(".code-block").forEach((block) => {
+        const button = block.querySelector(".copy-code");
+        const code = block.querySelector("code");
+        button.addEventListener("click", async () => {
+            try {
+                await copyText(code.textContent);
+                button.textContent = "Copiado";
+                setTimeout(() => {
+                    button.textContent = "Copiar";
+                }, 1200);
+            } catch (error) {
+                button.textContent = "Error";
+                setTimeout(() => {
+                    button.textContent = "Copiar";
+                }, 1200);
+            }
+        });
+    });
+}
+
+async function copyText(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+        return;
+    }
+
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.style.position = "fixed";
+    textarea.style.left = "-9999px";
+    document.body.appendChild(textarea);
+    textarea.focus();
+    textarea.select();
+    document.execCommand("copy");
+    textarea.remove();
+}
+
+function escapeHtml(value) {
+    return String(value)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#039;");
+}
+
+function appendWaitingMessage() {
+    const node = document.createElement("article");
+    node.className = "bot-message message waiting-message";
+    node.innerHTML = `
+        <div class="thinking-row">
+            <strong>ValkirIA esta pensando</strong>
+            <span data-elapsed>0s</span>
+        </div>
+        <div class="cat-track" aria-hidden="true">
+            <div class="pixel-cat">
+                <span class="pixel-tail"></span>
+                <span class="pixel-body"></span>
+                <span class="pixel-head"></span>
+                <span class="pixel-eye left"></span>
+                <span class="pixel-eye right"></span>
+                <span class="pixel-whiskers left"></span>
+                <span class="pixel-whiskers right"></span>
+                <span class="pixel-shadow"></span>
+            </div>
+        </div>
+        <div class="progress-track"><span></span></div>
+    `;
+    chatContainer.appendChild(node);
+    scrollToBottom();
+    return node;
+}
+
+function startWaitingTimer(node, startedAt) {
+    const elapsedNode = node.querySelector("[data-elapsed]");
+
+    waitingTimer = setInterval(() => {
+        const elapsedSeconds = Math.floor((Date.now() - startedAt) / 1000);
+        elapsedNode.textContent = formatSeconds(elapsedSeconds);
+    }, 500);
+}
+
+function stopWaitingTimer() {
+    clearInterval(waitingTimer);
+    waitingTimer = null;
+}
+
+function setSending(isSending) {
+    sendButton.disabled = isSending;
+    messageInput.disabled = isSending;
+    fileInput.disabled = isSending;
+    folderInput.disabled = isSending;
+    sendButton.textContent = isSending ? "Esperando..." : "Enviar";
+    statusLabel.textContent = isSending ? "Procesando consulta" : statusLabel.textContent;
+}
+
+function saveResponseTime(seconds) {
+    responseHistory.push(seconds);
+    responseHistory = responseHistory.slice(-8);
+    localStorage.setItem("valkiria-response-history", JSON.stringify(responseHistory));
+}
+
+function formatSeconds(seconds) {
+    if (seconds < 60) return `${seconds}s`;
+    const minutes = Math.floor(seconds / 60);
+    const rest = seconds % 60;
+    return `${minutes}m ${rest}s`;
+}
+
+function formatBytes(bytes) {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function getSelectedFiles() {
+    return [
+        ...Array.from(fileInput.files),
+        ...Array.from(folderInput.files)
+    ];
+}
+
+function displayFileName(file) {
+    return file.webkitRelativePath || file.name;
+}
+
+function scrollToBottom() {
+    chatContainer.scrollTop = chatContainer.scrollHeight;
+}
+</script>
+
+</body>
+</html>
