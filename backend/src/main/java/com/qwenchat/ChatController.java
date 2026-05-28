@@ -40,6 +40,14 @@ public class ChatController {
         return chatPersistenceService.listChats(user);
     }
 
+    @GetMapping("/api/keepalive")
+    public Map<String, String> keepAlive(@AuthenticationPrincipal OidcUser user) {
+        return Map.of(
+                "status", "ok",
+                "user", user == null ? "unknown" : user.getSubject()
+        );
+    }
+
     @GetMapping("/api/chats/{id}")
     public ResponseEntity<ChatDetail> chatDetail(
             @AuthenticationPrincipal OidcUser user,
